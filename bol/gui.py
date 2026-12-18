@@ -152,7 +152,15 @@ from .launch import (
     session_notice_title,
     single_window_session,
 )
-from .log import _LEVELS, BolError, Cancelled, desktop_notify, is_fixable, warn
+from .log import (
+    _LEVELS,
+    BolError,
+    Cancelled,
+    desktop_notify,
+    failure_message,
+    is_fixable,
+    warn,
+)
 from .mc_style import (
     McAvatarBadge,
     McChevron,
@@ -209,6 +217,7 @@ from .relocation import DIRS_TO_MOVE, FILES_TO_MOVE, migrate_data, paths_overlap
 from .update import (
     check_for_update,
     describe_install,
+    install_waiting,
     self_update,
     update_kind,
 )
@@ -1778,6 +1787,11 @@ class Worker(QThread):
     # RuntimeWarning. See MainWindow.set_progress for what that cost (#216).
     progress = Signal("qint64", "qint64")
 
+    # What the work is, for a system error that ends it to say "Could not
+    # finish <doing>: …" (#502); a caller may set it on the worker. Left
+    # None, the error is still said as a sentence, without it.
+    doing = None
+
     def __init__(self, fn: Callable, *args, **kwargs):
         super().__init__()
         self._fn = fn
@@ -1810,7 +1824,8 @@ class Worker(QThread):
                 kwargs["progress"] = self._emit_progress
             self.done.emit(self._fn(*self._args, **kwargs))
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI
-            self.failed.emit(str(exc) or type(exc).__name__)
+            # A system error is said as what was being done (#502).
+            self.failed.emit(failure_message(exc, self.doing))
 
     def _emit_progress(self, got, total):
         self.progress.emit(got, total)
@@ -3046,6 +3061,7 @@ class _VersionRowDelegate(QStyledItemDelegate):
     ROLE_TITLE = Qt.UserRole + 2    # str: "Latest release" / "Bedrock 26.65"
     ROLE_SUBTITLE = Qt.UserRole + 3 # str: "26.65"
     ROLE_PREVIEW = Qt.UserRole + 4  # bool: preview edition
+    ROLE_EDITION = Qt.UserRole + 5  # str: edition id, for its own icon
 
     ROW_H = 54
 
@@ -3070,15 +3086,16 @@ class _VersionRowDelegate(QStyledItemDelegate):
         painter.fillRect(rect, bg)
 
         is_preview = bool(index.data(self.ROLE_PREVIEW))
-        pm = make_block_pixmap(28, preview=is_preview)
+        edition_id = index.data(self.ROLE_EDITION)
+        pm = (make_edition_fallback_pixmap(edition_id, 28) if edition_id
+              else make_block_pixmap(28, preview=is_preview))
         ix = rect.left() + 14
         iy = rect.top() + (rect.height() - 28) // 2
         painter.drawPixmap(ix, iy, pm)
 
         tx = ix + 40
         installed = bool(index.data(self.ROLE))
-        right_pad = 12 if installed else 92
-        tw = max(40, rect.right() - tx - right_pad)
+        tw = max(40, rect.right() - tx - 12)
 
         title = str(index.data(self.ROLE_TITLE) or index.data(Qt.DisplayRole) or "")
         subtitle = str(index.data(self.ROLE_SUBTITLE) or "")
@@ -3100,12 +3117,14 @@ class _VersionRowDelegate(QStyledItemDelegate):
                          Qt.AlignLeft | Qt.AlignVCenter, subtitle)
 
         if not installed:
+            # On the line of the number, which is short, and not beside the
+            # title: there it took 92 px from "Latest preview".
             f_tag = painter.font()
             f_tag.setBold(False)
             f_tag.setPointSizeF(8.0)
             painter.setFont(f_tag)
             painter.setPen(QColor(getattr(theme, "muted", "#888888")))
-            painter.drawText(rect.adjusted(0, 0, -12, 0),
+            painter.drawText(QRect(tx, rect.top() + 28, tw, 18),
                              Qt.AlignRight | Qt.AlignVCenter, tr("Not installed"))
 
         painter.restore()
@@ -3232,16 +3251,28 @@ class VersionPicker(Popup):
         self.close()
         self.new_install_requested.emit()
 
-    def set_labels(self, labels, current, installed=(), latest_label=None):
-        """Populate installed builds in official Minecraft Launcher 2-line format."""
+    def set_labels(self, labels, current, installed=(), latest_label=None,
+                   latest_labels=None):
+        """Populate installed builds in official Minecraft Launcher 2-line format.
+
+        ``latest_labels`` are the newest build of each channel the list
+        holds (#495), ``latest_label`` the one newest of a list of one.
+        """
         installed = set(installed)
+        latest = (set(latest_labels) if latest_labels is not None
+                  else {latest_label} if latest_label is not None else None)
         self.list.clear()
         for idx, lab in enumerate(labels):
             it = QListWidgetItem(lab)
             is_preview = "BETA" in lab or "Preview" in lab
+            # A UWP build is never "the latest": its channel ended with
+            # 1.21.51, and its row names it so beside the Bedrock ones.
+            is_uwp = lab.endswith("  ·  UWP")
             ver_num = lab.split("  ")[0].strip()
-            is_latest = (lab == latest_label) if latest_label is not None else (idx == 0)
-            if is_latest:
+            is_latest = (lab in latest) if latest is not None else (idx == 0)
+            if is_uwp:
+                title = f"{tr('UWP')} {ver_num}"
+            elif is_latest:
                 title = tr("Latest preview") if is_preview else tr("Latest release")
             else:
                 title = f"{tr('Preview')} {ver_num}" if is_preview else f"{tr('Stable')} {ver_num}"
@@ -3249,6 +3280,8 @@ class VersionPicker(Popup):
             it.setData(_VersionRowDelegate.ROLE_TITLE, title)
             it.setData(_VersionRowDelegate.ROLE_SUBTITLE, ver_num)
             it.setData(_VersionRowDelegate.ROLE_PREVIEW, is_preview)
+            if is_uwp:
+                it.setData(_VersionRowDelegate.ROLE_EDITION, "uwp")
             self.list.addItem(it)
             if lab == current:
                 self.list.setCurrentItem(it)
@@ -3495,6 +3528,17 @@ def update_signed_out_explainer():
         "offline mode, with no Realms, no servers, no friends, no "
         "Marketplace, and none of the skin packs your account owns, free "
         "ones included.")
+
+
+# PLAY with a saved sign-in Microsoft refused (#506): Minecraft would start
+# offline without a word, and the next window the player saw was the game's
+# own sign-in error.
+def refused_sign_in_explainer():
+    return tr(
+        "Microsoft no longer accepts the Xbox Live sign-in saved on this "
+        "computer: it has expired or was signed out elsewhere. Sign in once "
+        "more to play online; nothing your account owns is lost. Offline, "
+        "Minecraft starts without Realms, servers or friends.")
 
 
 # Set once the update's sign-out has been told: that warning shows even to a
@@ -3768,7 +3812,11 @@ class LaunchWorker(QThread):
             self.already_running.emit(str(exc))
         except Exception as exc:
             self.come_back.emit()
-            message = str(exc) or type(exc).__name__
+            # "[Errno 38] Function not implemented" was all a failed PLAY
+            # said in #502: a system error names what was being done.
+            message = failure_message(
+                exc, "preparing Minecraft" if self._setting_up
+                else "starting Minecraft")
             from .xodus import DOWNLOAD_CANCELLED_MESSAGE, NotOwned, NotSignedIn
             if self._stop and self._setting_up:
                 # KILL came first: whatever the setup tripped over on its way
@@ -3796,6 +3844,32 @@ _VERSION_LIST_ERRORS = {}
 # to an edition find its own choice again.
 _EDITION_VERSIONS_KEY = "edition_versions"
 
+# Minecraft for Windows' channels, behind the one BEDROCK EDITION tile in the
+# rail (#495), as the official launcher lists Preview in the version list
+# beside PLAY and Blockintosh lists Windows 10 Edition's builds there too.
+# Each build in that list still names its channel, and each channel keeps
+# its own data, theme and pages.
+_BEDROCK_CHANNELS = ("release", "preview", "uwp")
+# Settings key: the channel of the Minecraft build chosen last, which the
+# BEDROCK EDITION tile goes back to.
+_BEDROCK_CHANNEL_KEY = "bedrock_channel"
+
+
+def _rail_edition_id(edition_id):
+    """The rail tile an edition is under: BEDROCK EDITION's for a channel of
+    Minecraft for Windows, its own for another game."""
+    eid = str(edition_id or "release").lower()
+    return "release" if eid in _BEDROCK_CHANNELS else eid
+
+
+def _newest_by_edition(labels, versions):
+    """The newest build of each edition, by edition id: the first listed,
+    as each edition's catalogue comes newest first."""
+    newest = {}
+    for label, version in zip(labels, versions):
+        newest.setdefault(_version_edition_id(version), label)
+    return newest
+
 
 def _version_edition_id(v):
     """The edition id of one picker entry, whatever shape it was given in."""
@@ -3815,7 +3889,7 @@ def _version_label(v):
     return version_label(edition, v["tag"], v["beta"], v.get("build"))
 
 
-def _play_bar_choices(edition_labels, installed):
+def _play_bar_choices(edition_labels, installed, offered=None):
     """The builds the PLAY bar's version list offers for one edition.
 
     Every build on disk, plus the edition's newest whether it is on disk or
@@ -3825,12 +3899,16 @@ def _play_bar_choices(edition_labels, installed):
     had not turned on "Keep Minecraft up to date": one still on 1.26.65 saw
     nothing newer anywhere near PLAY, while a Realm already on 1.26.70
     refused that build with "Terracotta" (#474).
+
+    ``offered`` replaces the newest where one list holds several channels
+    (#495): Minecraft's newest release and newest preview, and the build
+    chosen now, whether on disk or not.
     """
     if not edition_labels:
         return []
-    newest = edition_labels[0]
+    offered = {edition_labels[0]} if offered is None else set(offered)
     return [label for label in edition_labels
-            if label == newest or label in installed]
+            if label in offered or label in installed]
 
 
 class MainWindow(TabShowsFocus, QMainWindow):
@@ -4379,14 +4457,14 @@ class MainWindow(TabShowsFocus, QMainWindow):
         col.addWidget(self.acct_card)
 
         # Official Minecraft Launcher-style left-rail game list (all 3.0.0 editions)
+        # Preview and UWP are channels of BEDROCK EDITION's, picked in the
+        # version list beside PLAY (#495): no tile of their own.
         _RAIL_LABELS = {
             "release": tr("BEDROCK EDITION"),
-            "preview": tr("PREVIEW"),
             "dungeons": tr("DUNGEONS"),
             "dungeons2": tr("DUNGEONS II"),
             "legends": tr("LEGENDS"),
             "education": tr("EDUCATION"),
-            "uwp": tr("BEDROCK UWP"),
         }
         self._rail_edition_group = QButtonGroup(self)
         self._rail_edition_group.setExclusive(True)
@@ -4400,6 +4478,8 @@ class MainWindow(TabShowsFocus, QMainWindow):
         editions_col.setContentsMargins(0, 0, 0, 0)
         editions_col.setSpacing(0)
         for eid, entry in self._edition_entries.items():
+            if _rail_edition_id(eid) != eid:
+                continue
             label = _RAIL_LABELS.get(
                 eid, str(entry.get("short") or entry.get("name") or eid).upper()
             )
@@ -4465,12 +4545,24 @@ class MainWindow(TabShowsFocus, QMainWindow):
     def _on_edition_rail_clicked(self, edition_id: str):
         if self.stack.currentWidget() is not self.hero_page:
             self.go_home()
+        if edition_id == "release":
+            # BEDROCK EDITION's tile: the channel chosen last (#495).
+            edition_id = self._bedrock_channel()
         self.select_edition(edition_id)
+
+    def _bedrock_channel(self):
+        """The channel of Minecraft for Windows chosen last: Release,
+        Preview or UWP, which BEDROCK EDITION's tile goes back to."""
+        channel = str(self.settings.get(_BEDROCK_CHANNEL_KEY) or "").lower()
+        if channel in _BEDROCK_CHANNELS and channel in self.edition_buttons:
+            return channel
+        return "release"
 
     def _sync_edition_rail(self, edition_id: str):
         btns = getattr(self, "rail_edition_buttons", None)
         if not btns:
             return
+        edition_id = _rail_edition_id(edition_id)
         if self._page_key() in self._STANDALONE_PAGES or edition_id not in btns:
             self._rail_edition_group.setExclusive(False)
             for b in btns.values():
@@ -5870,9 +5962,10 @@ class MainWindow(TabShowsFocus, QMainWindow):
         return marked
 
     def open_picker(self):
-        all_labels = [l for l, v in zip(self.ui_state.get("labels") or [],
+        listed = [(l, v) for l, v in zip(self.ui_state.get("labels") or [],
                                          self.ui_state.get("versions") or [])
-                      if self._edition_matches(v)]
+                  if self._listed_beside_play(v)]
+        all_labels = [l for l, _v in listed]
         if not all_labels:
             if self._checked_edition_id() in _VERSION_LIST_ERRORS:
                 # This game's list could not be read (offline at start,
@@ -5884,9 +5977,10 @@ class MainWindow(TabShowsFocus, QMainWindow):
         installed = self._installed_labels()
         # The builds on disk and the newest one (#474); older builds that
         # are not installed are installed from the Installations page.
-        shown = _play_bar_choices(all_labels, installed)
+        newest, offered = self._play_bar_offer(listed)
+        shown = _play_bar_choices(all_labels, installed, offered)
         self.version_popup.set_labels(
-            shown, self.ver_label.text(), installed, latest_label=all_labels[0]
+            shown, self.ver_label.text(), installed, latest_labels=newest
         )
         self.version_popup.setFixedWidth(self.ver_field.width())
         self.ver_field.set_open_state(True)
@@ -5939,6 +6033,30 @@ class MainWindow(TabShowsFocus, QMainWindow):
 
     def _edition_matches(self, v, wanted=None):
         return _version_edition_id(v) == (wanted or self._checked_edition_id())
+
+    def _listed_beside_play(self, v):
+        """Whether the version list beside PLAY holds this build: one of the
+        game on screen, any of Minecraft for Windows' channels (#495)."""
+        return (_rail_edition_id(_version_edition_id(v))
+                == _rail_edition_id(self._checked_edition_id()))
+
+    def _play_bar_offer(self, listed):
+        """(newest of each channel, builds offered whether on disk or not)
+        for the (label, version) pairs listed beside PLAY.
+
+        A channel's newest is offered, as the official launcher's "Latest
+        release" and "Latest preview" are (#474), and so is the build
+        chosen now. UWP's newest is not: that channel ended with 1.21.51,
+        and the New installation list has every build of it.
+        """
+        newest = _newest_by_edition([l for l, _v in listed],
+                                    [v for _l, v in listed])
+        offered = {label for edition_id, label in newest.items()
+                   if edition_id != "uwp"}
+        current = self.ver_label.text()
+        if any(label == current for label, _v in listed):
+            offered.add(current)
+        return list(newest.values()), offered
 
     def select_edition(self, edition_id):
         eid = str(edition_id or "release").lower()
@@ -6040,6 +6158,10 @@ class MainWindow(TabShowsFocus, QMainWindow):
             changed = True
         if picked and self.settings.get("ui_edition") != edition_id:
             self.settings["ui_edition"] = edition_id
+            changed = True
+        if picked and edition_id in _BEDROCK_CHANNELS and \
+                self.settings.get(_BEDROCK_CHANNEL_KEY) != edition_id:
+            self.settings[_BEDROCK_CHANNEL_KEY] = edition_id
             changed = True
         if picked:
             picks = self.settings.get(_EDITION_VERSIONS_KEY)
@@ -6286,13 +6408,14 @@ class MainWindow(TabShowsFocus, QMainWindow):
         if _alive(self.version_popup) and self.version_popup.isVisible():
             current = self.version_popup.list.currentItem()
             current_label = current.text() if current else self.ver_label.text()
-            open_labels = [l for l, v in zip(labels, versions)
-                           if self._edition_matches(v)]
+            listed = [(l, v) for l, v in zip(labels, versions)
+                      if self._listed_beside_play(v)]
             installed = self._installed_labels()
-            shown = _play_bar_choices(open_labels, installed)
+            newest, offered = self._play_bar_offer(listed)
+            shown = _play_bar_choices([l for l, _v in listed], installed,
+                                      offered)
             self.version_popup.set_labels(
-                shown, current_label, installed,
-                latest_label=open_labels[0] if open_labels else None,
+                shown, current_label, installed, latest_labels=newest,
             )
         cur_eid = self._checked_edition_id()
         cur_picked = self.selected_version()
@@ -7065,6 +7188,18 @@ class MainWindow(TabShowsFocus, QMainWindow):
         # with no button at all -- leaves PLAY doing what it has always done.
         return "signin" if box.clickedButton() is sign else "play"
 
+    def _offer_sign_in_again(self):
+        """PLAY with a saved sign-in Microsoft refused: sign in again, or
+        play offline. Returns "signin" or "play"."""
+        box = self._box(QMessageBox.Warning,
+                        tr("Microsoft refused the saved sign-in"),
+                        refused_sign_in_explainer())
+        box.addButton(tr("Play offline"), QMessageBox.RejectRole)
+        again = box.addButton(tr("Sign in again"), QMessageBox.AcceptRole)
+        box.setDefaultButton(again)
+        box.exec()
+        return "signin" if box.clickedButton() is again else "play"
+
     def _offer_unreachable_xbox_action(self) -> str:
         """Warn before launching when startup/retry Xbox Live verification failed."""
         reason = getattr(self, "_acct_health_error", "").strip()
@@ -7098,6 +7233,18 @@ class MainWindow(TabShowsFocus, QMainWindow):
         PLAY resumes on its own once that finishes.
         """
         if msa_signed_in():
+            if getattr(self, "_acct_mode", "in") == "relink":
+                # Its card says "Sign in again" either way; the question at
+                # PLAY is the offline warning, which a player can turn off.
+                if (not self.settings.get("warn_offline_play", True)
+                        or self._offer_sign_in_again() == "play"):
+                    return True
+                self.ui_state["play_after_signin"] = True
+                if _alive(getattr(self, "accounts_menu", None)):
+                    self.accounts_menu.close()
+                # In this mode the click retires the refused sign-in first.
+                self.acct_click()
+                return False
             if getattr(self, "_acct_health", "unknown") == "unreachable":
                 choice = self._offer_unreachable_xbox_action()
                 if choice == "play":
@@ -7347,10 +7494,18 @@ class MainWindow(TabShowsFocus, QMainWindow):
                 fresh, error = msa_refresh_result(
                     token.get("refresh_token"), client_id=app_id)
                 if not fresh:
+                    # Said in the log as well as on the account card: the
+                    # card is gone by the time a report is written, and a
+                    # report without it could not tell why (#506).
                     if (error == "invalid_grant"
                             and account_epoch_is_current(epoch)):
+                        warn("Xbox Live check: Microsoft no longer accepts "
+                             "the sign-in saved on this computer; click "
+                             "'Sign in again' to make a new one.")
                         self._auth_bridge.refused.emit()
                     elif account_epoch_is_current(epoch):
+                        warn("Xbox Live check: the saved sign-in could not "
+                             f"be refreshed ({error or 'no answer'}).")
                         self._auth_bridge.unreachable.emit(str(error or ""))
                     return
                 saved = {"refresh_token": fresh["refresh_token"],
@@ -7373,6 +7528,7 @@ class MainWindow(TabShowsFocus, QMainWindow):
                     raw = str(exc).strip()
                     if "tls handshake eof" in raw.lower():
                         raw = "TLS handshake EOF (login.live.com)"
+                    warn(f"Xbox Live check failed: {raw[:240] or type(exc).__name__}")
                     self._auth_bridge.unreachable.emit(raw[:240])
             finally:
                 self._warm_preauth_running = False
@@ -10849,7 +11005,8 @@ class MainWindow(TabShowsFocus, QMainWindow):
         if page_key == "changelog":
             return getattr(self, "whats_new_btn", None)
         btns = getattr(self, "rail_edition_buttons", None) or {}
-        return btns.get(self._checked_edition_id()) or getattr(self, "rail_stable_btn", None)
+        return (btns.get(_rail_edition_id(self._checked_edition_id()))
+                or getattr(self, "rail_stable_btn", None))
 
     _HEADER_TAB_ORDER = (
         "home", "installations", "content", "mods", "profiles", "shortcuts"
@@ -11292,6 +11449,19 @@ def _stall_watch_start(app):
     return watchdog
 
 
+def _finish_play_sessions():
+    """Wait for what the last play session still sends in the background:
+    the Xbox presence it takes down and its last achievements, each for no
+    longer than its own deadline (bol.presence, bol.gameevents).
+
+    Their atexit hooks wait for them too, but the GUI may leave with
+    os._exit, which runs none: the presence then stayed up on Xbox Live
+    and the last achievements were never sent. The way a stop signal ends
+    the process waits for them the same way.
+    """
+    supervision.finish_play_sessions()
+
+
 def gui():
     """Launch the PySide6 GUI."""
     from .deps import ensure_gui_deps
@@ -11344,6 +11514,8 @@ def gui():
     start_pending(window)
     rc = app.exec()
     claimed.close()
+    # Before the exit below, which may be os._exit and skip atexit.
+    _finish_play_sessions()
     # Gracefully stop & wait briefly for any parked background QThreads (e.g.
     # ImageLoader or artwork decode) before Python finalizes module globals.
     # If a blocking network QThread (urllib/Windows Update) is still mid-socket
@@ -11373,5 +11545,10 @@ def gui():
                 sys.stderr.flush()
             except Exception:
                 pass
+            # What bol.__main__ does at exit, which os._exit skips: the
+            # update this window installed and was not restarted for. The
+            # last thing before leaving, as nothing may be read out of the
+            # old .pyz once it is replaced.
+            install_waiting()
             os._exit(int(rc or 0))
         _ORPHAN_WORKERS.clear()
